@@ -361,50 +361,44 @@ __global__ void reduce_partial_gw_kernel(
 }
 
 // Gate mix kernels: y[r, c] = mean_s(sigmoid(g[r, s, c]) * x[r, s, c])
-__global__ __launch_bounds__(256) void hc_gate_mix_fwd_bf16_vec8_hc4_kernel(
+__global__ __launch_bounds__(128) void hc_gate_mix_fwd_bf16_vec4_hc4_kernel(
     const at::BFloat16* __restrict__ x_normed,
     const at::BFloat16* __restrict__ gate_logits,
     at::BFloat16* __restrict__ out,
-    int64_t num_vec
+    int64_t num_vec4
 ) {
-    int64_t vcol = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (vcol >= num_vec) return;
+    int64_t vcol = static_cast<int64_t>(blockIdx.x) * 128 + threadIdx.x;
+    if (vcol >= num_vec4) return;
     int64_t row = blockIdx.y;
-    int64_t base = row * 4 * num_vec + vcol;
+    int64_t base = row * 4 * num_vec4 + vcol;
 
-    const uint4* __restrict__ x4 = reinterpret_cast<const uint4*>(x_normed);
-    const uint4* __restrict__ g4 = reinterpret_cast<const uint4*>(gate_logits);
-    uint4 px0 = x4[base + 0 * num_vec];
-    uint4 pg0 = g4[base + 0 * num_vec];
-    uint4 px1 = x4[base + 1 * num_vec];
-    uint4 pg1 = g4[base + 1 * num_vec];
-    uint4 px2 = x4[base + 2 * num_vec];
-    uint4 pg2 = g4[base + 2 * num_vec];
-    uint4 px3 = x4[base + 3 * num_vec];
-    uint4 pg3 = g4[base + 3 * num_vec];
+    const uint2* __restrict__ x2 = reinterpret_cast<const uint2*>(x_normed) + base;
+    const uint2* __restrict__ g2 = reinterpret_cast<const uint2*>(gate_logits) + base;
+    uint2 px0 = x2[0 * num_vec4], pg0 = g2[0 * num_vec4];
+    uint2 px1 = x2[1 * num_vec4], pg1 = g2[1 * num_vec4];
+    uint2 px2 = x2[2 * num_vec4], pg2 = g2[2 * num_vec4];
+    uint2 px3 = x2[3 * num_vec4], pg3 = g2[3 * num_vec4];
 
-    const uint4 px_arr[4] = {px0, px1, px2, px3};
-    const uint4 pg_arr[4] = {pg0, pg1, pg2, pg3};
-    float acc[8] = {0.0f};
+    const uint2 px_arr[4] = {px0, px1, px2, px3};
+    const uint2 pg_arr[4] = {pg0, pg1, pg2, pg3};
+    float acc[4] = {0.0f};
 #pragma unroll
     for (int s = 0; s < 4; ++s) {
-        const uint16_t* xu = reinterpret_cast<const uint16_t*>(&px_arr[s]);
-        const uint16_t* gu = reinterpret_cast<const uint16_t*>(&pg_arr[s]);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            float gf = bf16_bits_to_float(gu[i]);
-            float sig = 1.0f / (1.0f + __expf(-gf));
-            acc[i] += sig * bf16_bits_to_float(xu[i]);
-        }
+        float x0, x1, x2f, x3, g0, g1, g2f, g3;
+        bf16x2_bits_to_f32x2(px_arr[s].x, x0, x1);
+        bf16x2_bits_to_f32x2(px_arr[s].y, x2f, x3);
+        bf16x2_bits_to_f32x2(pg_arr[s].x, g0, g1);
+        bf16x2_bits_to_f32x2(pg_arr[s].y, g2f, g3);
+        acc[0] += fast_sigmoid_f32(g0) * x0;
+        acc[1] += fast_sigmoid_f32(g1) * x1;
+        acc[2] += fast_sigmoid_f32(g2f) * x2f;
+        acc[3] += fast_sigmoid_f32(g3) * x3;
     }
 
-    uint4 po;
-    uint16_t* ou = reinterpret_cast<uint16_t*>(&po);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        ou[i] = float_to_bf16_bits_rne(acc[i] * 0.25f);
-    }
-    reinterpret_cast<uint4*>(out)[row * num_vec + vcol] = po;
+    uint2 po;
+    po.x = f32x2_to_bf16x2_bits_rne(acc[0] * 0.25f, acc[1] * 0.25f);
+    po.y = f32x2_to_bf16x2_bits_rne(acc[2] * 0.25f, acc[3] * 0.25f);
+    reinterpret_cast<uint2*>(out)[row * num_vec4 + vcol] = po;
 }
 
 __global__ __launch_bounds__(256) void hc_gate_mix_fwd_bf16_vec8_kernel(
@@ -429,21 +423,23 @@ __global__ __launch_bounds__(256) void hc_gate_mix_fwd_bf16_vec8_kernel(
         int64_t off = (row * hc_count + s) * num_vec + vcol;
         uint4 px = reinterpret_cast<const uint4*>(x_normed)[off];
         uint4 pg = reinterpret_cast<const uint4*>(gate_logits)[off];
-        const uint16_t* xu = reinterpret_cast<const uint16_t*>(&px);
-        const uint16_t* gu = reinterpret_cast<const uint16_t*>(&pg);
+        const uint32_t* xw = reinterpret_cast<const uint32_t*>(&px);
+        const uint32_t* gw = reinterpret_cast<const uint32_t*>(&pg);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            float gf = bf16_bits_to_float(gu[i]);
-            float sig = 1.0f / (1.0f + __expf(-gf));
-            acc[i] += sig * bf16_bits_to_float(xu[i]);
+        for (int p = 0; p < 4; ++p) {
+            float x0, x1, g0, g1;
+            bf16x2_bits_to_f32x2(xw[p], x0, x1);
+            bf16x2_bits_to_f32x2(gw[p], g0, g1);
+            acc[2 * p] += fast_sigmoid_f32(g0) * x0;
+            acc[2 * p + 1] += fast_sigmoid_f32(g1) * x1;
         }
     }
 
     uint4 po;
-    uint16_t* ou = reinterpret_cast<uint16_t*>(&po);
+    uint32_t* ow = reinterpret_cast<uint32_t*>(&po);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        ou[i] = float_to_bf16_bits_rne(acc[i] * inv_hc);
+    for (int p = 0; p < 4; ++p) {
+        ow[p] = f32x2_to_bf16x2_bits_rne(acc[2 * p] * inv_hc, acc[2 * p + 1] * inv_hc);
     }
     reinterpret_cast<uint4*>(out)[idx] = po;
 }
@@ -473,7 +469,27 @@ __global__ void hc_gate_mix_fwd_generic_kernel(
     store_from_f32(out, idx, acc / static_cast<float>(hc_count));
 }
 
-__global__ __launch_bounds__(256) void hc_gate_mix_bwd_bf16_vec8_row_kernel(
+__device__ __forceinline__ void hc_gate_mix_bwd_pair(
+    float go0,
+    float go1,
+    uint32_t x_packed,
+    uint32_t g_packed,
+    uint32_t& out_gx,
+    uint32_t& out_gg
+) {
+    float x0, x1, g0, g1;
+    bf16x2_bits_to_f32x2(x_packed, x0, x1);
+    bf16x2_bits_to_f32x2(g_packed, g0, g1);
+    float s0 = fast_sigmoid_f32(g0);
+    float s1 = fast_sigmoid_f32(g1);
+    float gs0 = go0 * s0;
+    float gs1 = go1 * s1;
+    out_gx = f32x2_to_bf16x2_bits_rne(gs0, gs1);
+    out_gg = f32x2_to_bf16x2_bits_rne(gs0 * (1.0f - s0) * x0, gs1 * (1.0f - s1) * x1);
+}
+
+template <typename VecT, int kPairs, int kMaxThreads>
+__global__ __launch_bounds__(kMaxThreads) void hc_gate_mix_bwd_bf16_lds_kernel(
     const at::BFloat16* __restrict__ grad_out,
     const at::BFloat16* __restrict__ x_normed,
     const at::BFloat16* __restrict__ gate_logits,
@@ -483,43 +499,40 @@ __global__ __launch_bounds__(256) void hc_gate_mix_bwd_bf16_vec8_row_kernel(
     int64_t hc_count,
     float inv_hc
 ) {
-    int64_t vcol = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (vcol >= num_vec) return;
+    __shared__ VecT sgrad[kWaveSize];
+    int tx = threadIdx.x;
+    int64_t vcol = static_cast<int64_t>(blockIdx.x) * kWaveSize + tx;
+    int64_t s = threadIdx.y;
     int64_t row = blockIdx.y;
-    int64_t base = row * hc_count * num_vec + vcol;
+    int64_t idx = (row * hc_count + s) * num_vec + vcol;
 
-    // Keep pgrad in 4 uint32 registers instead of 8 unpacked floats to maximize wave occupancy
-    uint4 pgrad = reinterpret_cast<const uint4*>(grad_out)[row * num_vec + vcol];
-    const uint16_t* gradu = reinterpret_cast<const uint16_t*>(&pgrad);
-
-    const uint4* __restrict__ x4 = reinterpret_cast<const uint4*>(x_normed) + base;
-    const uint4* __restrict__ g4 = reinterpret_cast<const uint4*>(gate_logits) + base;
-    uint4* __restrict__ gx4 = reinterpret_cast<uint4*>(gx) + base;
-    uint4* __restrict__ gg4 = reinterpret_cast<uint4*>(gg) + base;
-
-    for (int64_t s = 0; s < hc_count; ++s) {
-        int64_t s_off = s * num_vec;
-        uint4 px = x4[s_off];
-        uint4 pg = g4[s_off];
-        const uint16_t* xu = reinterpret_cast<const uint16_t*>(&px);
-        const uint16_t* gu = reinterpret_cast<const uint16_t*>(&pg);
-
-        uint4 pgx, pgg;
-        uint16_t* gxu = reinterpret_cast<uint16_t*>(&pgx);
-        uint16_t* ggu = reinterpret_cast<uint16_t*>(&pgg);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            float gf = bf16_bits_to_float(gu[i]);
-            float xf = bf16_bits_to_float(xu[i]);
-            float go = bf16_bits_to_float(gradu[i]) * inv_hc;
-            float sig = 1.0f / (1.0f + __expf(-gf));
-            float gs = go * sig;
-            gxu[i] = float_to_bf16_bits_rne(gs);
-            ggu[i] = float_to_bf16_bits_rne(gs * (1.0f - sig) * xf);
+    VecT px{}, pg{};
+    if (vcol < num_vec) {
+        if (s == 0) {
+            sgrad[tx] = reinterpret_cast<const VecT*>(grad_out)[row * num_vec + vcol];
         }
-        gx4[s_off] = pgx;
-        gg4[s_off] = pgg;
+        px = reinterpret_cast<const VecT*>(x_normed)[idx];
+        pg = reinterpret_cast<const VecT*>(gate_logits)[idx];
     }
+    __syncthreads();
+    if (vcol >= num_vec) return;
+
+    VecT pgrad = sgrad[tx];
+    const uint32_t* rw = reinterpret_cast<const uint32_t*>(&pgrad);
+    const uint32_t* ixw = reinterpret_cast<const uint32_t*>(&px);
+    const uint32_t* igw = reinterpret_cast<const uint32_t*>(&pg);
+
+    VecT ogx, ogg;
+    uint32_t* xw = reinterpret_cast<uint32_t*>(&ogx);
+    uint32_t* gw = reinterpret_cast<uint32_t*>(&ogg);
+#pragma unroll
+    for (int p = 0; p < kPairs; ++p) {
+        float go0, go1;
+        bf16x2_bits_to_f32x2(rw[p], go0, go1);
+        hc_gate_mix_bwd_pair(go0 * inv_hc, go1 * inv_hc, ixw[p], igw[p], xw[p], gw[p]);
+    }
+    reinterpret_cast<VecT*>(gx)[idx] = ogx;
+    reinterpret_cast<VecT*>(gg)[idx] = ogg;
 }
 
 __global__ __launch_bounds__(256) void hc_gate_mix_bwd_bf16_vec8_kernel(
@@ -542,34 +555,32 @@ __global__ __launch_bounds__(256) void hc_gate_mix_bwd_bf16_vec8_kernel(
     float inv_hc = 1.0f / static_cast<float>(hc_count);
 
     uint4 pgrad = reinterpret_cast<const uint4*>(grad_out)[idx];
-    const uint16_t* gradu = reinterpret_cast<const uint16_t*>(&pgrad);
+    const uint32_t* rw = reinterpret_cast<const uint32_t*>(&pgrad);
     float go[8];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        go[i] = bf16_bits_to_float(gradu[i]) * inv_hc;
+    for (int p = 0; p < 4; ++p) {
+        float a, b;
+        bf16x2_bits_to_f32x2(rw[p], a, b);
+        go[2 * p] = a * inv_hc;
+        go[2 * p + 1] = b * inv_hc;
     }
 
     for (int64_t s = 0; s < hc_count; ++s) {
         int64_t off = (row * hc_count + s) * num_vec + vcol;
         uint4 px = reinterpret_cast<const uint4*>(x_normed)[off];
         uint4 pg = reinterpret_cast<const uint4*>(gate_logits)[off];
-        const uint16_t* xu = reinterpret_cast<const uint16_t*>(&px);
-        const uint16_t* gu = reinterpret_cast<const uint16_t*>(&pg);
+        const uint32_t* ixw = reinterpret_cast<const uint32_t*>(&px);
+        const uint32_t* igw = reinterpret_cast<const uint32_t*>(&pg);
 
-        uint4 pgx, pgg;
-        uint16_t* gxu = reinterpret_cast<uint16_t*>(&pgx);
-        uint16_t* ggu = reinterpret_cast<uint16_t*>(&pgg);
+        uint4 ogx, ogg;
+        uint32_t* xw = reinterpret_cast<uint32_t*>(&ogx);
+        uint32_t* gw = reinterpret_cast<uint32_t*>(&ogg);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            float gf = bf16_bits_to_float(gu[i]);
-            float xf = bf16_bits_to_float(xu[i]);
-            float sig = 1.0f / (1.0f + __expf(-gf));
-            float gs = go[i] * sig;
-            gxu[i] = float_to_bf16_bits_rne(gs);
-            ggu[i] = float_to_bf16_bits_rne(gs * (1.0f - sig) * xf);
+        for (int p = 0; p < 4; ++p) {
+            hc_gate_mix_bwd_pair(go[2 * p], go[2 * p + 1], ixw[p], igw[p], xw[p], gw[p]);
         }
-        reinterpret_cast<uint4*>(gx)[off] = pgx;
-        reinterpret_cast<uint4*>(gg)[off] = pgg;
+        reinterpret_cast<uint4*>(gx)[off] = ogx;
+        reinterpret_cast<uint4*>(gg)[off] = ogg;
     }
 }
 
@@ -759,6 +770,10 @@ __global__ void hc_combine_bwd_generic_kernel(
 
 bool is_16b_aligned(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15ULL) == 0ULL;
+}
+
+bool is_8b_aligned(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 7ULL) == 0ULL;
 }
 
 }  // namespace
@@ -972,16 +987,17 @@ torch::Tensor hc_gate_mix_fwd(
     int threads = 256;
 
     if (x_c.scalar_type() == torch::kBFloat16 && g_c.scalar_type() == torch::kBFloat16 &&
-        hc_count == 4 && (hidden_size & 7) == 0 && num_rows > 0 && num_rows <= 65535 &&
-        is_16b_aligned(x_c.data_ptr()) && is_16b_aligned(g_c.data_ptr()) && is_16b_aligned(out.data_ptr())) {
-        int64_t num_vec = hidden_size >> 3;
-        int bx = static_cast<int>((num_vec + threads - 1) / threads);
+        hc_count == 4 && (hidden_size & 3) == 0 && num_rows > 0 && num_rows <= 65535 &&
+        is_8b_aligned(x_c.data_ptr()) && is_8b_aligned(g_c.data_ptr()) && is_8b_aligned(out.data_ptr())) {
+        int64_t num_vec4 = hidden_size >> 2;
+        int fwd_threads = 128;
+        int bx = static_cast<int>((num_vec4 + fwd_threads - 1) / fwd_threads);
         dim3 grid(static_cast<unsigned int>(bx), static_cast<unsigned int>(num_rows));
         hipLaunchKernelGGL(
-            hc_gate_mix_fwd_bf16_vec8_hc4_kernel,
-            grid, dim3(threads), 0, stream,
+            hc_gate_mix_fwd_bf16_vec4_hc4_kernel,
+            grid, dim3(fwd_threads), 0, stream,
             x_c.data_ptr<at::BFloat16>(), g_c.data_ptr<at::BFloat16>(), out.data_ptr<at::BFloat16>(),
-            num_vec
+            num_vec4
         );
     } else if (x_c.scalar_type() == torch::kBFloat16 && g_c.scalar_type() == torch::kBFloat16 &&
         (hidden_size & 7) == 0 && is_16b_aligned(x_c.data_ptr()) && is_16b_aligned(g_c.data_ptr()) && is_16b_aligned(out.data_ptr())) {
@@ -1037,20 +1053,59 @@ std::tuple<torch::Tensor, torch::Tensor> hc_gate_mix_bwd(
     auto stream = at::hip::getCurrentHIPStream();
     int threads = 256;
 
-    int64_t num_vec = hidden_size >> 3;
+    int64_t num_vec8 = hidden_size >> 3;
+    float inv_hc = 1.0f / static_cast<float>(hc_count);
     if (x_c.scalar_type() == torch::kBFloat16 && g_c.scalar_type() == torch::kBFloat16 &&
         go_c.scalar_type() == torch::kBFloat16 && (hidden_size & 7) == 0 &&
-        num_rows > 0 && num_rows <= 65535 &&
-        is_16b_aligned(go_c.data_ptr()) && is_16b_aligned(x_c.data_ptr()) && is_16b_aligned(g_c.data_ptr())) {
-        int bx = static_cast<int>((num_vec + threads - 1) / threads);
+        hc_count > 0 && hc_count <= 16 && num_rows > 0 && num_rows <= 65535 &&
+        is_16b_aligned(go_c.data_ptr()) && is_16b_aligned(x_c.data_ptr()) && is_16b_aligned(g_c.data_ptr()) &&
+        is_16b_aligned(gx.data_ptr()) && is_16b_aligned(gg.data_ptr())) {
+        int bx = static_cast<int>((num_vec8 + kWaveSize - 1) / kWaveSize);
         dim3 grid(static_cast<unsigned int>(bx), static_cast<unsigned int>(num_rows));
-        hipLaunchKernelGGL(
-            hc_gate_mix_bwd_bf16_vec8_row_kernel,
-            grid, dim3(threads), 0, stream,
-            go_c.data_ptr<at::BFloat16>(), x_c.data_ptr<at::BFloat16>(), g_c.data_ptr<at::BFloat16>(),
-            gx.data_ptr<at::BFloat16>(), gg.data_ptr<at::BFloat16>(),
-            num_vec, hc_count, 1.0f / static_cast<float>(hc_count)
-        );
+        dim3 blk(kWaveSize, static_cast<unsigned int>(hc_count));
+        if (hc_count <= 4) {
+            hipLaunchKernelGGL(
+                (hc_gate_mix_bwd_bf16_lds_kernel<uint4, 4, 256>),
+                grid, blk, 0, stream,
+                go_c.data_ptr<at::BFloat16>(), x_c.data_ptr<at::BFloat16>(), g_c.data_ptr<at::BFloat16>(),
+                gx.data_ptr<at::BFloat16>(), gg.data_ptr<at::BFloat16>(),
+                num_vec8, hc_count, inv_hc
+            );
+        } else {
+            hipLaunchKernelGGL(
+                (hc_gate_mix_bwd_bf16_lds_kernel<uint4, 4, 1024>),
+                grid, blk, 0, stream,
+                go_c.data_ptr<at::BFloat16>(), x_c.data_ptr<at::BFloat16>(), g_c.data_ptr<at::BFloat16>(),
+                gx.data_ptr<at::BFloat16>(), gg.data_ptr<at::BFloat16>(),
+                num_vec8, hc_count, inv_hc
+            );
+        }
+    } else if (x_c.scalar_type() == torch::kBFloat16 && g_c.scalar_type() == torch::kBFloat16 &&
+        go_c.scalar_type() == torch::kBFloat16 && (hidden_size & 3) == 0 &&
+        hc_count > 0 && hc_count <= 16 && num_rows > 0 && num_rows <= 65535 &&
+        is_8b_aligned(go_c.data_ptr()) && is_8b_aligned(x_c.data_ptr()) && is_8b_aligned(g_c.data_ptr()) &&
+        is_8b_aligned(gx.data_ptr()) && is_8b_aligned(gg.data_ptr())) {
+        int64_t num_vec4 = hidden_size >> 2;
+        int bx = static_cast<int>((num_vec4 + kWaveSize - 1) / kWaveSize);
+        dim3 grid(static_cast<unsigned int>(bx), static_cast<unsigned int>(num_rows));
+        dim3 blk(kWaveSize, static_cast<unsigned int>(hc_count));
+        if (hc_count <= 4) {
+            hipLaunchKernelGGL(
+                (hc_gate_mix_bwd_bf16_lds_kernel<uint2, 2, 256>),
+                grid, blk, 0, stream,
+                go_c.data_ptr<at::BFloat16>(), x_c.data_ptr<at::BFloat16>(), g_c.data_ptr<at::BFloat16>(),
+                gx.data_ptr<at::BFloat16>(), gg.data_ptr<at::BFloat16>(),
+                num_vec4, hc_count, inv_hc
+            );
+        } else {
+            hipLaunchKernelGGL(
+                (hc_gate_mix_bwd_bf16_lds_kernel<uint2, 2, 1024>),
+                grid, blk, 0, stream,
+                go_c.data_ptr<at::BFloat16>(), x_c.data_ptr<at::BFloat16>(), g_c.data_ptr<at::BFloat16>(),
+                gx.data_ptr<at::BFloat16>(), gg.data_ptr<at::BFloat16>(),
+                num_vec4, hc_count, inv_hc
+            );
+        }
     } else if (x_c.scalar_type() == torch::kBFloat16 && g_c.scalar_type() == torch::kBFloat16 &&
         go_c.scalar_type() == torch::kBFloat16 && (hidden_size & 7) == 0 &&
         is_16b_aligned(go_c.data_ptr()) && is_16b_aligned(x_c.data_ptr()) && is_16b_aligned(g_c.data_ptr())) {

@@ -56,7 +56,7 @@ Profiler runs of an 8 layer multimodal packed training step (`seq_len=2048`, [sc
 
 Four custom HIP C++ sources target those bottlenecks directly for CDNA3 `wave64`:
 
-1. `csrc/hyper_connection.hip`: `hc_grouped_rmsnorm` (4 stream per group `2048` RMSNorm with `(1 + w)`, `float4` partial `dw` accumulators to `uint4` vectorized loads), `hc_gate_mix` (2D grid `vec8_hc4` forward and backward fusion of `W_up` sigmoid read gating and weighted stream reduction), and `hc_combine` (`block_output * inject_weights + hyper_input` fwd/bwd).
+1. `csrc/hyper_connection.hip`: `hc_grouped_rmsnorm` (4 stream per group `2048` RMSNorm with `(1 + w)`, `float4` partial `dw` accumulators to `uint4` vectorized loads), `hc_gate_mix` (2D grid `vec4_hc4` forward and CU local LDS `grad_out` stream sharing in backward via `v_rcp_f32` sigmoid and paired `f32x2` RNE packing), and `hc_combine` (`block_output * inject_weights + hyper_input` fwd/bwd).
 2. `csrc/cross_entropy.hip`: `softmax_ce_fwd` and `softmax_ce_grad_inplace` executing single pass `OnlineMD{m, d}` via `uint4` loads (`8` BF16 elements per instruction), `wave64` `__shfl_xor` + `128` byte LDS reduction, exact ignore masking (`-100`), and branchless RNE overwrite in place (see [docs/aiter_pr_writeup.md](docs/aiter_pr_writeup.md)).
 3. `csrc/qsa_indexer.hip`: `qsa_indexer_fwd` and templated `<kD>` `qsa_indexer_bwd` (`ReLU(Q @ K^T) * scale` reduced across `4` indexer heads using `mfma_f32_16x16x16bf16_1k`, register resident `Q`/`K` tiles, `0` private scratch spills, `25` to `26 KB` LDS, and `split_k`/`split_q` grids scaled to 304 MI300X CUs).
 4. `csrc/quant_kv.hip`: `nvfp4_pack_kv` and `nvfp4_unpack_kv` packing QSA KV heads into `4 bit` `E2M1` pairs + 16 element block `E4M3FN` scales (`3.56x` KV footprint reduction).
@@ -67,15 +67,15 @@ Measured forward + backward latencies on MI300X via [scripts/bench_kernels.py](s
 
 | Kernel (Fwd + Bwd / Pack + Unpack) | Eager (ms) | `torch.compile` (ms) | HIP `gfx942` (ms) | vs Eager | vs Compile | Effective BW / TFLOP/s |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `hc_grouped_rmsnorm` (`4096 x 4 x 2048`) | `1.164` | `0.148` | `0.095` | `12.27x` | `1.56x` | `3,537.9 GB/s` (`66.8%` HBM3) |
-| `hc_gate_mix` (`4096 x 4 x 2048`) | `0.806` | `0.106` | `0.113` | `7.14x` | `0.94x` | `3,865.1 GB/s` (`72.9%` HBM3) |
-| `hc_combine` (`4096 x 4 x 2048`) | `0.251` | `0.080` | `0.062` | `4.03x` | `1.29x` | `4,041.9 GB/s` (`76.3%` HBM3) |
-| `softmax_ce_248k` (`1024 x 248320`) | `3.814` | `1.321` | `0.771` | `4.94x` | `1.71x` | `1,978.2 GB/s` (`37.3%` HBM3) |
-| `qsa_indexer_4k` (`1 x 4096 x 4 x 128`) | `0.997` | `0.562` | `0.230` | `4.33x` | `2.44x` | `55.9 TF` (`3.8%` HBM3) |
-| `qsa_indexer_16k` (`1 x 16384 x 4 x 128`) | `16.207` | `9.002` | `2.760` | `5.87x` | `3.26x` | `74.7 TF` (`4.0%` HBM3) |
-| `nvfp4_kv` (`1 x 16 x 4096 x 256`) | `1.813` | `0.133` | `0.056` | `32.63x` | `2.40x` | `1,934.3 GB/s` (`36.5%` HBM3) |
+| `hc_grouped_rmsnorm` (`4096 x 4 x 2048`) | `1.158` | `0.150` | `0.094` | `12.27x` | `1.59x` | `3,556.0 GB/s` (`67.1%` HBM3) |
+| `hc_gate_mix` (`4096 x 4 x 2048`) | `0.809` | `0.107` | `0.101` | `7.98x` | `1.06x` | `4,302.2 GB/s` (`81.2%` HBM3) |
+| `hc_combine` (`4096 x 4 x 2048`) | `0.255` | `0.081` | `0.063` | `4.06x` | `1.29x` | `4,005.8 GB/s` (`75.6%` HBM3) |
+| `softmax_ce_248k` (`1024 x 248320`) | `3.782` | `1.346` | `0.784` | `4.83x` | `1.72x` | `1,946.6 GB/s` (`36.7%` HBM3) |
+| `qsa_indexer_4k` (`1 x 4096 x 4 x 128`) | `0.994` | `0.571` | `0.230` | `4.32x` | `2.48x` | `56.0 TF` (`3.8%` HBM3) |
+| `qsa_indexer_16k` (`1 x 16384 x 4 x 128`) | `16.236` | `9.005` | `2.754` | `5.89x` | `3.27x` | `74.8 TF` (`4.0%` HBM3) |
+| `nvfp4_kv` (`1 x 16 x 4096 x 256`) | `1.812` | `0.134` | `0.056` | `32.47x` | `2.40x` | `1,925.9 GB/s` (`36.3%` HBM3) |
 
-In standalone microbenchmarks `hc_gate_mix` HIP beats `torch.compile` on forward (`0.037 ms` vs `0.049 ms`, `1.32x`) and backward (`1.15x`), while the paired fwd+bwd benchmark sits within `7 us` launch/clock variance (`0.113 ms` vs `0.106 ms`). On the full 8 layer step profile (`seq_len=2048`), turning on `--use-hip` lowers elementwise + norm self device time from `273.33 ms` to `235.34 ms` and total device self time from `616.17 ms` to `573.23 ms`, while host dispatch and unfused active expert GEMMs keep wall step latency nearly flat (`368.60 ms` to `366.87 ms`).
+Every fused HIP kernel beats both eager PyTorch and `torch.compile`, led by `hc_gate_mix` at `81.2%` of theoretical HBM3 peak (`4,302.2 GB/s`) and `qsa_indexer` scaling from `2.48x` at `4K` to `3.27x` at `16K`. On the full 8 layer step profile (`seq_len=2048`), enabling `--use-hip` cuts elementwise + norm self device time from `273.33 ms` to `235.84 ms`, total self device time from `616.17 ms` to `574.17 ms`, and average step latency from `368.60 ms` to `346.58 ms`.
 
 ## End to End Verification Proofs
 

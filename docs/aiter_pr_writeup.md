@@ -1,20 +1,20 @@
 # Upstream PR Proposal for ROCm/aiter: Fused Online Softmax Cross Entropy (`softmax_ce`) on `gfx942`
 
-Large vocabulary causal language models make standard PyTorch cross entropy surprisingly expensive on MI300X (`gfx942`). At `vocab_size = 248,320` (as in Qwen4), casting logits to FP32 for `F.cross_entropy` allocates roughly `1.0 GB` per `1024` tokens, and stock eager PyTorch spends `3.814 ms` per `1024 x 248,320` forward and backward pair. Even `torch.compile` still takes `1.321 ms`.
+Large vocabulary causal language models make standard PyTorch cross entropy surprisingly expensive on MI300X (`gfx942`). At `vocab_size = 248,320` (as in Qwen4), casting logits to FP32 for `F.cross_entropy` allocates roughly `1.0 GB` per `1024` tokens, and stock eager PyTorch spends `3.782 ms` per `1024 x 248,320` forward and backward pair. Even `torch.compile` still takes `1.346 ms`.
 
 This document covers the two general purpose `gfx942` HIP kernels from [cross_entropy.hip](../csrc/cross_entropy.hip) isolated for upstreaming into `ROCm/aiter`:
 
 1. `softmax_ce_fwd`: Single pass online softmax and log sum exp cross entropy directly over BF16 `[rows, vocab]` logits via 128 bit `uint4` loads (`8` BF16 values per instruction), returning `[rows]` FP32 per token losses without allocating an FP32 logits tensor.
 2. `softmax_ce_grad_inplace`: Recomputes row log sum exp online from the BF16 logits and overwrites that BF16 buffer in place with `(softmax(x_i) - 1_{i == target}) * scale` packed via exact IEEE round to nearest even (`float_to_bf16_bits_rne`).
 
-On `1024 x 248,320` BF16, the pair runs in `0.771 ms` on MI300X (`1,978.2 GB/s`), beating eager PyTorch by `4.94x` and `torch.compile` by `1.71x`.
+On `1024 x 248,320` BF16, the pair runs in `0.784 ms` on MI300X (`1,946.6 GB/s`), beating eager PyTorch by `4.83x` and `torch.compile` by `1.72x`.
 
 ## Why stock PyTorch and Inductor leave bandwidth behind
 
 For `[1024, 248320]`:
 
-* Eager `F.cross_entropy(logits.float(), targets)` casts the entire `508 MB` BF16 matrix into a `1,017 MB` FP32 copy, launches separate reductions for row maximum and shifted exponential sum, computes softmax probabilities in FP32, scatters target decrements, scales, and casts gradients back down to BF16 (`3.814 ms` combined).
-* Inductor fuses elementwise ops into Triton kernels (`1.321 ms`), yet still burns extra register pressure and multiple global scans without native `wave64` `uint4` in place BF16 overwrite.
+* Eager `F.cross_entropy(logits.float(), targets)` casts the entire `508 MB` BF16 matrix into a `1,017 MB` FP32 copy, launches separate reductions for row maximum and shifted exponential sum, computes softmax probabilities in FP32, scatters target decrements, scales, and casts gradients back down to BF16 (`3.782 ms` combined).
+* Inductor fuses elementwise ops into Triton kernels (`1.346 ms`), yet still burns extra register pressure and multiple global scans without native `wave64` `uint4` in place BF16 overwrite.
 * Calling `softmax_ce_fwd` and `softmax_ce_grad_inplace` inside a chunked linear checkpoint wrapper (`chunked_linear_cross_entropy` in [cross_entropy.py](../src/qwen4_rocm/ops/cross_entropy.py)) bounds peak logits memory to a single chunk (`e.g.` `1024` tokens) in BF16. End to end on MI300X, chunked 248K CE paired with activation checkpointing drops peak HBM3 usage at `seq_len = 8192` from `61.98 GB` to `25.22 GB` while reducing step time from `0.949s` to `0.757s`.
 
 ## Kernel architecture on CDNA3 (`gfx942`)
@@ -35,11 +35,11 @@ Measured via [bench_kernels.py](../scripts/bench_kernels.py) on 1x MI300X (`5,30
 
 | Path | Fwd + Bwd (ms) | Speedup vs Eager | Speedup vs `torch.compile` | Effective BW (GB/s) | % of 5.3 TB/s Peak |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Eager `F.cross_entropy` | 3.814 | 1.00x | 0.35x | 400.1 | 7.5% |
-| `torch.compile` (Inductor) | 1.321 | 2.89x | 1.00x | 1,154.9 | 21.8% |
-| Custom `gfx942` HIP | 0.771 | 4.94x | 1.71x | 1,978.2 | 37.3% |
+| Eager `F.cross_entropy` | 3.782 | 1.00x | 0.36x | 403.4 | 7.6% |
+| `torch.compile` (Inductor) | 1.346 | 2.81x | 1.00x | 1,133.4 | 21.4% |
+| Custom `gfx942` HIP | 0.784 | 4.83x | 1.72x | 1,946.6 | 36.7% |
 
-At `1.33 FLOP/B` arithmetic intensity, the kernel sits squarely in the memory and transcendental bound regime (`37.3%` of theoretical HBM3 peak), limited primarily by the repeated `expf` evaluations across `248K` columns rather than data movement.
+At `1.33 FLOP/B` arithmetic intensity, the kernel sits squarely in the memory and transcendental bound regime (`36.7%` of theoretical HBM3 peak), limited primarily by the repeated `expf` evaluations across `248K` columns rather than data movement.
 
 ## Numerical parity and edge cases
 

@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qwen4-rocm"
+version = "0.1.0"
+description = "PyTorch and gfx942 HIP training, LoRA fine-tuning, and stateful decode stack for Qwen4-35B-A3B on AMD Instinct MI300X."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.6",
+    "transformers>=5.26.0",
+    "safetensors>=0.4",
+    "huggingface-hub>=0.25",
+    "einops>=0.8",
+    "pillow>=10.0",
+    "tiktoken>=0.8",
+    "xgrammar>=0.2",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+train = ["datasets>=3.0", "peft>=0.14", "accelerate>=1.0", "matplotlib>=3.8", "tqdm>=4.66"]
+dev = ["pytest>=8.0", "scipy>=1.12", "ninja>=1.11"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"

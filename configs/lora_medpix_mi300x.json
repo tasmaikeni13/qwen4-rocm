@@ -1,0 +1,31 @@
+{
+  "model_id": "Qwen/Qwen4-35B-A3B",
+  "dataset": "mmoukouba/MedPix-VQA",
+  "max_seq_len": 1536,
+  "shortest_edge": 65536,
+  "longest_edge": 524288,
+  "lora_rank": 8,
+  "lora_alpha": 32,
+  "lora_targets": [
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "linear_attn.in_proj_qkv",
+    "linear_attn.out_proj",
+    "visual.merger.linear_fc1",
+    "visual.merger.linear_fc2"
+  ],
+  "freeze_vision_tower": true,
+  "freeze_engram": true,
+  "freeze_qsa_indexers": true,
+  "activation_checkpointing": true,
+  "chunked_ce_chunk_size": 4096,
+  "lr": 1e-4,
+  "min_lr": 1e-5,
+  "warmup_steps": 6,
+  "max_steps": 45,
+  "grad_accum_steps": 4,
+  "micro_batch_size": 1,
+  "seed": 1234
+}

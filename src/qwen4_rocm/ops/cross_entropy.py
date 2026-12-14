@@ -51,12 +51,18 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
         x_valid = flat_x.index_select(0, valid_indices).contiguous()
         y_valid = flat_y.index_select(0, valid_indices).long().contiguous()
 
+        hip_mod = load_hip_kernels()
+        has_hip_fwd = hip_mod is not None and hasattr(hip_mod, "softmax_ce_fwd") and flat_x.is_cuda
+
         loss_sum = torch.zeros((), dtype=torch.float32, device=hidden_states.device)
         with torch.no_grad():
             for start in range(0, num_valid, chunk_size):
                 end = min(start + chunk_size, num_valid)
-                logits_c = F.linear(x_valid[start:end].to(weight.dtype), weight).float()
-                loss_sum = loss_sum + F.cross_entropy(logits_c, y_valid[start:end], reduction="sum")
+                logits_c = F.linear(x_valid[start:end].to(weight.dtype), weight)
+                if has_hip_fwd:
+                    loss_sum = loss_sum + hip_mod.softmax_ce_fwd(logits_c, y_valid[start:end]).sum()
+                else:
+                    loss_sum = loss_sum + F.cross_entropy(logits_c.float(), y_valid[start:end], reduction="sum")
 
         ctx.empty = False
         ctx.save_for_backward(x_valid, weight, y_valid, valid_indices)

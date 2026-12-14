@@ -4,6 +4,7 @@ __pycache__/
 *.so
 *.o
 *.hip.o
+*_hip.hip
 *.a
 build/
 dist/

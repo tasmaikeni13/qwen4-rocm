@@ -85,18 +85,23 @@ def load_qwen4_weights(
     buffer_dict = dict(model.named_buffers())
     loaded_params: set[str] = set()
 
-    # Pre-compute cumulative row offsets for the 128 Engram shards so each shard copies straight into slice
+    # Pre-compute cumulative row offsets for the 128 Engram shards (and any global FP8 scale)
     ngram_shard_shapes: dict[int, int] = {}
+    ngram_scales: dict[str, torch.Tensor] = {}
     ngram_target_key = None
     for shard, keys in shard_to_keys.items():
         shard_ngram_keys = [k for k in keys if _SHARD_RE.match(k)]
-        if not shard_ngram_keys:
+        shard_scale_keys = [k for k in keys if k.endswith(".ngram_embedding.weight_scale")]
+        if not shard_ngram_keys and not shard_scale_keys:
             continue
         with safe_open(snap_dir / shard, framework="pt", device="cpu") as f:
             for k in shard_ngram_keys:
                 m = _SHARD_RE.match(k)
                 ngram_target_key = m.group(1)
                 ngram_shard_shapes[int(m.group(2))] = f.get_slice(k).get_shape()[0]
+            for k in shard_scale_keys:
+                mod_prefix = k[: -len(".weight_scale")]
+                ngram_scales[mod_prefix] = f.get_tensor(k).to(torch.float32)
 
     ngram_offsets: dict[int, int] = {}
     running_row = 0
@@ -126,14 +131,22 @@ def load_qwen4_weights(
                 if m_shard:
                     mod_prefix, s_idx = m_shard.group(1), int(m_shard.group(2))
                     tensor = f.get_tensor(key)
+                    scale = ngram_scales.get(mod_prefix)
                     row_start = ngram_offsets[s_idx]
                     row_end = row_start + tensor.shape[0]
                     if offload_engram_to_host:
                         buf = buffer_dict[f"{mod_prefix.replace('.ple_embedding.ngram_embedding', '.ple_embedding')}.ngram_embedding_host"]
-                        buf[row_start:row_end].copy_(tensor.to(dtype=buf.dtype))
+                        if scale is not None:
+                            buf[row_start:row_end].copy_((tensor.to(torch.float32) * scale).to(dtype=buf.dtype))
+                        else:
+                            buf[row_start:row_end].copy_(tensor.to(dtype=buf.dtype))
                     else:
                         param = param_dict[f"{mod_prefix}.weight"]
-                        param.data[row_start:row_end].copy_(tensor.to(device=target_dev, dtype=param.dtype))
+                        if scale is not None:
+                            t_dev = tensor.to(device=target_dev, dtype=torch.float32) * scale.to(target_dev)
+                            param.data[row_start:row_end].copy_(t_dev.to(dtype=param.dtype))
+                        else:
+                            param.data[row_start:row_end].copy_(tensor.to(device=target_dev, dtype=param.dtype))
                     loaded_params.add(f"{mod_prefix}.weight")
                     continue
 
@@ -248,22 +261,22 @@ def _materialize_empty_model(
                 mod._buffers[bname] = torch.empty(buf.shape, dtype=buf.dtype, device=target_dev)
 
     # Re-initialize deterministic rotary inv_freq and prime hash lookup tables
-    for mod in model.modules():
-        if hasattr(mod, "inv_freq") and hasattr(mod, "config"):
-            from .rope import Qwen4TextRotaryEmbedding, Qwen4VisionRotaryEmbedding
+    from .rope import Qwen4TextRotaryEmbedding, Qwen4VisionRotaryEmbedding
 
-            if isinstance(mod, Qwen4TextRotaryEmbedding):
-                inv = 1.0 / (
-                    mod.config.rope_theta
-                    ** (torch.arange(0, mod.rotary_dim, 2, dtype=torch.float32, device=target_dev) / mod.rotary_dim)
-                )
-                mod.inv_freq.copy_(inv)
-            elif isinstance(mod, Qwen4VisionRotaryEmbedding):
-                spatial_dim = mod.inv_freq.numel() * 2
-                inv = 1.0 / (
-                    mod.rope_theta ** (torch.arange(0, spatial_dim, 2, dtype=torch.float32, device=target_dev) / spatial_dim)
-                )
-                mod.inv_freq.copy_(inv)
+    for mod in model.modules():
+        if isinstance(mod, Qwen4TextRotaryEmbedding):
+            # Compute pow() on CPU in fp32 to match HF's reference inverse-frequency buffer bit-for-bit
+            inv = 1.0 / (
+                mod.config.rope_theta
+                ** (torch.arange(0, mod.rotary_dim, 2, dtype=torch.float32) / mod.rotary_dim)
+            )
+            mod.inv_freq.copy_(inv.to(target_dev))
+        elif isinstance(mod, Qwen4VisionRotaryEmbedding):
+            spatial_dim = mod.inv_freq.numel() * 2
+            inv = 1.0 / (
+                mod.rope_theta ** (torch.arange(0, spatial_dim, 2, dtype=torch.float32) / spatial_dim)
+            )
+            mod.inv_freq.copy_(inv.to(target_dev))
 
     from .engram import NGramEmbedding, build_layer_multipliers
 

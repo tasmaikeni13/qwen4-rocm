@@ -52,7 +52,8 @@ def load_hip_kernels(verbose: bool = False) -> Any | None:
         return None
 
     sources = sorted(
-        [str(p) for p in csrc_dir.glob("*.cpp")] + [str(p) for p in csrc_dir.glob("*.hip")]
+        [str(p) for p in csrc_dir.glob("*.cpp") if not p.name.endswith("_hip.cpp")]
+        + [str(p) for p in csrc_dir.glob("*.hip") if not p.name.endswith("_hip.hip")]
     )
     if not sources:
         return None
@@ -75,11 +76,20 @@ def load_hip_kernels(verbose: bool = False) -> Any | None:
     if bitcode:
         hip_flags.append(f"--rocm-device-lib-path={bitcode}")
 
+    extra_ldflags = []
+    if rocm_root and os.path.isdir(os.path.join(rocm_root, "lib")):
+        extra_ldflags.append(f"-L{os.path.join(rocm_root, 'lib')}")
+
+    sys_inc_flags = []
+    for inc in extra_includes:
+        sys_inc_flags.extend(["-isystem", inc])
+
     return load(
         name="qwen4_rocm_hip_ext",
         sources=sources,
-        extra_include_paths=[str(csrc_dir / "include"), *extra_includes],
-        extra_cflags=["-O3", "-std=c++20"],
-        extra_cuda_cflags=hip_flags,
+        extra_include_paths=[str(csrc_dir / "include")],
+        extra_cflags=["-O3", "-std=c++20", *sys_inc_flags],
+        extra_cuda_cflags=[*hip_flags, *sys_inc_flags],
+        extra_ldflags=extra_ldflags,
         verbose=verbose,
     )

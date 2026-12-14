@@ -1,0 +1,111 @@
+#pragma once
+
+#include <hip/hip_runtime.h>
+#include <cstdint>
+#include <cmath>
+
+namespace qwen4_hip {
+
+constexpr int kWaveSize = 64;
+
+__device__ __forceinline__ float bf16_bits_to_float(uint16_t raw) {
+    uint32_t bits = static_cast<uint32_t>(raw) << 16;
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ uint16_t float_to_bf16_bits_rne(float val) {
+    uint32_t bits = __float_as_uint(val);
+    uint32_t is_nan = (bits & 0x7FFFFFFFU) > 0x7F800000U;
+    uint32_t nan_bits = (bits >> 16) | 0x0040U;
+    uint32_t rne_bits = (bits + 0x7FFFU + ((bits >> 16) & 1U)) >> 16;
+    return static_cast<uint16_t>(is_nan ? nan_bits : rne_bits);
+}
+
+__device__ __forceinline__ float warp_reduce_sum(float val) {
+#pragma unroll
+    for (int offset = 32; offset >= 1; offset >>= 1) {
+        val += __shfl_xor(val, offset, kWaveSize);
+    }
+    return val;
+}
+
+__device__ __forceinline__ float warp_reduce_max(float val) {
+#pragma unroll
+    for (int offset = 32; offset >= 1; offset >>= 1) {
+        val = fmaxf(val, __shfl_xor(val, offset, kWaveSize));
+    }
+    return val;
+}
+
+// Convert positive fp32 scale clamped to [2^-9, 448.0] into IEEE FP8 E4M3FN byte
+// (round-to-nearest-even) and also return the exact quantized fp32 scale value.
+__device__ __forceinline__ void quantize_scale_e4m3fn(
+    float scale, uint8_t& out_byte, float& out_quant_f32
+) {
+    scale = fminf(fmaxf(scale, 1.0f / 512.0f), 448.0f);
+    uint32_t u = __float_as_uint(scale);
+    int exp_f32 = static_cast<int>((u >> 23) & 0xFFU) - 127;
+    uint32_t mant_f32 = u & 0x7FFFFFU;
+
+    // E4M3FN bias = 7; normal exponents run from -6 to +8 (biased 1..15)
+    int e_biased = exp_f32 + 7;
+    uint8_t byte_val = 0;
+    if (e_biased <= 0) {
+        // Subnormal E4M3FN: value = mant3 * 2^-9, where mant3 in [1..7]
+        uint32_t sig = (0x800000U | mant_f32); // 1.23 fixed-point at bit 23
+        int rshift = 20 + (1 - e_biased);
+        uint32_t q = sig >> rshift;
+        uint32_t rem = sig & ((1U << rshift) - 1U);
+        uint32_t half = 1U << (rshift - 1);
+        if (rem > half || (rem == half && (q & 1U))) {
+            q += 1U;
+        }
+        if (q >= 8U) {
+            byte_val = static_cast<uint8_t>(1U << 3); // Rounds up into smallest normal
+        } else {
+            byte_val = static_cast<uint8_t>(q);
+        }
+    } else {
+        // Normal E4M3FN: round 23-bit mantissa down to 3 bits
+        uint32_t q = mant_f32 >> 20;
+        uint32_t rem = mant_f32 & 0xFFFFFU;
+        constexpr uint32_t kHalf = 0x80000U;
+        if (rem > kHalf || (rem == kHalf && (q & 1U))) {
+            q += 1U;
+            if (q == 8U) {
+                q = 0U;
+                e_biased += 1;
+            }
+        }
+        // E4M3FN reserves 0x7F (exp=15, mant=7) for NaN; max finite is 0x7E (448.0)
+        if (e_biased > 15 || (e_biased == 15 && q >= 6U)) {
+            byte_val = 0x7EU;
+        } else {
+            byte_val = static_cast<uint8_t>((e_biased << 3) | q);
+        }
+    }
+    out_byte = byte_val;
+
+    // Reconstruct exact fp32 value of out_byte
+    int eb = (byte_val >> 3) & 0x0F;
+    int mb = byte_val & 0x07;
+    if (eb == 0) {
+        out_quant_f32 = ldexpf(static_cast<float>(mb), -9);
+    } else {
+        out_quant_f32 = ldexpf(1.0f + static_cast<float>(mb) * 0.125f, eb - 7);
+    }
+}
+
+__device__ __forceinline__ float dequantize_e4m3fn_byte(uint8_t byte_val) {
+    uint8_t sign = byte_val & 0x80U;
+    uint8_t mag = byte_val & 0x7FU;
+    if (mag == 0) return 0.0f;
+    if (mag == 0x7FU) return NAN;
+    int eb = (mag >> 3) & 0x0F;
+    int mb = mag & 0x07;
+    float v = (eb == 0) ? ldexpf(static_cast<float>(mb), -9)
+                        : ldexpf(1.0f + static_cast<float>(mb) * 0.125f, eb - 7);
+    return sign ? -v : v;
+}
+
+}  // namespace qwen4_hip

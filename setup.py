@@ -40,7 +40,8 @@ def _build_extensions():
     rocm_root, extra_includes, bitcode_dir = _discover_rocm_paths()
     csrc_dir = Path(__file__).parent / "csrc"
     sources = sorted(
-        [str(p) for p in csrc_dir.glob("*.cpp")] + [str(p) for p in csrc_dir.glob("*.hip")]
+        [str(p) for p in csrc_dir.glob("*.cpp") if not p.name.endswith("_hip.cpp")]
+        + [str(p) for p in csrc_dir.glob("*.hip") if not p.name.endswith("_hip.hip")]
     )
     if not sources:
         return []
@@ -52,12 +53,24 @@ def _build_extensions():
     if bitcode_dir:
         hip_flags.append(f"--rocm-device-lib-path={bitcode_dir}")
 
+    lib_dirs = []
+    if rocm_root and os.path.isdir(os.path.join(rocm_root, "lib")):
+        lib_dirs.append(os.path.join(rocm_root, "lib"))
+
+    sys_inc_flags = []
+    for inc in extra_includes:
+        sys_inc_flags.extend(["-isystem", inc])
+
     return [
         CUDAExtension(
             name="qwen4_rocm._C_hip",
             sources=sources,
-            include_dirs=[str(csrc_dir / "include"), *extra_includes],
-            extra_compile_args={"cxx": ["-O3", "-std=c++20"], "nvcc": hip_flags},
+            include_dirs=[str(csrc_dir / "include")],
+            library_dirs=lib_dirs,
+            extra_compile_args={
+                "cxx": ["-O3", "-std=c++20", *sys_inc_flags],
+                "nvcc": [*hip_flags, *sys_inc_flags],
+            },
         )
     ]
 
